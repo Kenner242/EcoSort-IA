@@ -14,5 +14,6 @@ dataset/raw/images/*
 dataset/raw/labels/*
 !dataset/raw/*/.gitkeep
 training_log.txt
+qr_feria.png
 reports/*
 !reports/.gitkeep

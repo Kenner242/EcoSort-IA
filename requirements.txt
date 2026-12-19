@@ -21,11 +21,17 @@ pandas>=2.0.0,<3.0
 # Manejo de imágenes (PIL)
 pillow>=10.0.0
 
+# Lectura y validación de data.yaml
+pyyaml>=6.0,<7.0
+
 # Operaciones con arreglos numéricos
 numpy>=1.24.0,<2.3
 
 # Hash perceptual (phash) para detectar imágenes duplicadas
 imagehash>=4.3.1
+
+# Generación local de códigos QR para participación en feria
+qrcode[pil]>=7.4,<9.0
 
 # Pruebas automatizadas
 pytest>=8.0.0

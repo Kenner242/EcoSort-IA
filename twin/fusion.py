@@ -49,7 +49,9 @@ def decide(category, confidence, tactile=None):
     if category in (None, "", "none"):
         return Decision("ignorar", "revision", "No se reconoce un residuo.")
     if category == "electronic":
-        return Decision("revisar", "revision", "Residuo electrónico: llevar a punto limpio, no a reciclables.")
+        return Decision("revisar", "revision", "Residuo electrónico: llevar a un punto limpio.")
+    if category == "hazardous":
+        return Decision("revisar", "revision", "Residuo peligroso: no depositar en contenedores comunes; seguir la normativa local.")
     if confidence < CONF_MIN:
         return Decision("revisar", "revision", f"Confianza baja de la cámara ({confidence:.0%}).")
     if tactile is not None:

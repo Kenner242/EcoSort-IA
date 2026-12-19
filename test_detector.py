@@ -10,7 +10,20 @@ Las pruebas con modelo real se omiten automáticamente si no se puede cargar.
 import numpy as np
 import pytest
 
-from config import MODEL_PATH, POINTS_SYSTEM, POINTS_THRESHOLD, display_name, resolve_label
+from config import (
+    CLASS_ALIASES,
+    CLASS_METADATA,
+    CLASS_NAMES_ES,
+    MODEL_PATH,
+    POINTS_SYSTEM,
+    POINTS_THRESHOLD,
+    SPANISH_ALIASES,
+    WORLD_ITEMS,
+    WORLD_VOCAB,
+    display_name,
+    resolve_class_metadata,
+    resolve_label,
+)
 from detector import WasteDetector, draw_detections
 from gamification import EcoPointsManager
 
@@ -45,8 +58,13 @@ class _Box:
 
 
 class _Result:
-    def __init__(self, names, boxes):
-        self.names, self.boxes = names, boxes
+    def __init__(self, names, boxes, masks=None):
+        self.names, self.boxes, self.masks = names, boxes, masks
+
+
+class _Masks:
+    def __init__(self, polygons):
+        self.xy = polygons
 
 
 class FakeModel:
@@ -54,7 +72,8 @@ class FakeModel:
     def __init__(self, names, boxes):
         self._result = _Result(names, boxes)
 
-    def predict(self, source, conf, verbose):
+    def predict(self, source, conf, verbose, **kwargs):
+        self.last_options = {"source": source, "conf": conf, **kwargs}
         return [self._result]
 
 
@@ -76,10 +95,182 @@ def test_detections_are_in_spanish(fake_detector):
     image = np.full((400, 400, 3), 255, dtype=np.uint8)
     dets = fake_detector.detect(image)
     by_en = {d["label_en"]: d for d in dets}
-    assert by_en["bottle"]["label_es"] == "botella" and by_en["bottle"]["is_waste"] is True
+    assert by_en["bottle"]["label_es"] == "botella"
+    assert by_en["bottle"]["category"] == "none"
+    assert by_en["bottle"]["is_waste"] is False
     assert by_en["person"]["label_es"] == "persona" and by_en["person"]["is_waste"] is False
-    assert by_en["remote"]["category"] == "electronic" and by_en["remote"]["is_waste"] is False
+    assert by_en["remote"]["category"] == "electronic" and by_en["remote"]["is_waste"] is True
     assert dets[0]["confidence"] >= dets[-1]["confidence"]  # ordenadas de mayor a menor
+
+
+def test_detection_options_reach_model_and_confidence_is_validated(fake_detector):
+    image = np.zeros((128, 128, 3), dtype=np.uint8)
+    fake_detector.detect(image, conf=0.72, imgsz=416, max_det=25)
+
+    assert fake_detector.model.last_options["conf"] == 0.72
+    assert fake_detector.model.last_options["imgsz"] == 416
+    assert fake_detector.model.last_options["max_det"] == 25
+    assert fake_detector.model.last_options["agnostic_nms"] is True
+    assert fake_detector.detect(image, conf=1.1) == []
+
+
+def test_class_thresholds_filter_confusable_classes_without_lowering_global_confidence():
+    model = FakeModel(
+        {0: "cell phone", 1: "remote"},
+        [
+            _Box(0, 0.60, [0, 0, 20, 20]),
+            _Box(1, 0.60, [30, 30, 60, 60]),
+        ],
+    )
+    detector = WasteDetector(model=model)
+
+    detections = detector.detect(np.zeros((80, 80, 3), dtype=np.uint8), conf=0.40)
+
+    assert [item["label_en"] for item in detections] == ["remote"]
+    assert model.last_options["conf"] == pytest.approx(0.40)
+    assert model.last_options["agnostic_nms"] is True
+
+
+def test_world_vocabulary_contains_only_waste_classes():
+    excluded_terms = {
+        "person", "face", "hand", "old clothes", "fruit", "vegetable",
+        "table", "chair",
+    }
+
+    assert WORLD_VOCAB == [item[0] for item in WORLD_ITEMS]
+    assert not excluded_terms.intersection(WORLD_VOCAB)
+    assert all(category != "none" for _, _, category in WORLD_ITEMS)
+
+
+def test_segmentation_model_returns_instance_polygons_and_draws_them():
+    model = FakeModel(
+        {0: "bottle"},
+        [_Box(0, 0.9, [10, 10, 110, 110])],
+    )
+    model.task = "segment"
+    model._result = _Result(
+        {0: "bottle"},
+        [_Box(0, 0.9, [10, 10, 110, 110])],
+        _Masks([np.array([[20, 20], [90, 20], [90, 90], [20, 90]], dtype=np.float32)]),
+    )
+    detector = WasteDetector(model=model)
+    image = np.zeros((120, 120, 3), dtype=np.uint8)
+
+    detections = detector.detect(image)
+    annotated = draw_detections(image, detections)
+
+    assert detector.supports_segmentation
+    assert len(detections[0]["segmentation"]) >= 3
+    assert detections[0]["polygon"] == detections[0]["segmentation"]
+    assert detections[0]["mask_area"] == pytest.approx(4900.0)
+    assert detections[0]["centroid"] == pytest.approx([55.0, 55.0])
+    assert model.last_options["retina_masks"] is False
+    assert annotated.shape == image.shape
+    assert np.any(annotated[50, 50] != image[50, 50])
+    assert np.any(annotated[20, 40] != image[20, 40])
+    assert tuple(annotated[109, 109]) == (0, 0, 0)
+
+
+def test_segment_flag_loads_segmentation_model_even_if_world_was_requested(monkeypatch):
+    import ultralytics
+    from config import SEGMENTATION_FALLBACK_MODEL
+
+    loaded = []
+
+    class FakeSegmentationModel:
+        task = "segment"
+
+    def fake_yolo(model_name):
+        loaded.append(model_name)
+        return FakeSegmentationModel()
+
+    monkeypatch.setattr(ultralytics, "YOLO", fake_yolo)
+
+    detector = WasteDetector(mode="world", segment=True)
+
+    assert detector.supports_segmentation
+    assert detector.mode == "segment"
+    assert detector.model_source == SEGMENTATION_FALLBACK_MODEL
+    assert loaded == [SEGMENTATION_FALLBACK_MODEL]
+
+
+def test_segmentation_draw_uses_different_color_per_model_class():
+    image = np.zeros((100, 160, 3), dtype=np.uint8)
+    detections = [
+        {
+            "label_en": "plastic bottle",
+            "label_es": "botella de plástico",
+            "category": "plastic",
+            "is_waste": True,
+            "confidence": 0.9,
+            "bbox": [5, 5, 70, 70],
+            "polygon": [[10, 10], [65, 10], [65, 65], [10, 65]],
+            "centroid": [37, 37],
+        },
+        {
+            "label_en": "glass bottle",
+            "label_es": "botella de vidrio",
+            "category": "glass",
+            "is_waste": True,
+            "confidence": 0.9,
+            "bbox": [85, 5, 150, 70],
+            "polygon": [[90, 10], [145, 10], [145, 65], [90, 65]],
+            "centroid": [117, 37],
+        },
+    ]
+
+    annotated = draw_detections(image, detections, show_labels=False)
+
+    assert tuple(annotated[30, 30]) != tuple(annotated[30, 110])
+
+
+def test_draw_detections_can_skip_labels_for_live_video():
+    image = np.zeros((120, 120, 3), dtype=np.uint8)
+    detections = [{
+        "category": "plastic",
+        "is_waste": True,
+        "bbox": [10, 10, 110, 110],
+        "segmentation": [[20, 20], [90, 20], [90, 90], [20, 90]],
+    }, {
+        "category": "glass",
+        "is_waste": True,
+        "bbox": [2, 2, 16, 16],
+    }]
+
+    annotated = draw_detections(image, detections, show_labels=False)
+
+    assert annotated.shape == image.shape
+    assert np.any(annotated[50, 50] != image[50, 50])
+    assert tuple(annotated[109, 109]) == (0, 0, 0)
+    assert np.any(annotated[2, 2] != image[2, 2])
+
+
+def test_draw_detections_keeps_spanish_labels_inside_frame_edges():
+    image = np.zeros((80, 120, 3), dtype=np.uint8)
+    detections = [{
+        "category": "plastic",
+        "is_waste": True,
+        "label_es": "botella de plástico",
+        "confidence": 0.94,
+        "bbox": [112, 0, 120, 40],
+        "segmentation": [[112, 0], [119, 0], [119, 40], [112, 40]],
+    }]
+
+    annotated = draw_detections(image, detections)
+
+    assert annotated.shape == image.shape
+    assert tuple(annotated[4, 119]) == (67, 160, 46)
+    assert not np.any(annotated[79, 119] != image[79, 119])
+
+
+def test_electronics_and_hazardous_items_count_as_waste():
+    detector = WasteDetector(model=FakeModel(
+        {0: "battery", 1: "cell phone"},
+        [_Box(0, 0.9, [0, 0, 20, 20]), _Box(1, 0.9, [30, 30, 60, 60])],
+    ))
+    detections = detector.detect(np.zeros((80, 80, 3), dtype=np.uint8))
+
+    assert all(item["is_waste"] for item in detections)
 
 
 def test_draw_detections_keeps_shape(fake_detector):
@@ -94,8 +285,36 @@ def test_resolve_label_spanish_and_unknown():
     assert resolve_label("plastic bottle") == ("botella de plástico", "plastic")
     assert resolve_label("vidrio") == ("Vidrio", "glass")
     assert resolve_label("Cartón")[1] == "cardboard"
-    assert resolve_label("objeto raro")[1] == "none"
+    assert resolve_label("objeto raro") == ("Sin clasificar", "none")
     assert display_name("plastic") == "Plástico"
+
+
+def test_every_model_class_has_complete_spanish_metadata():
+    assert CLASS_METADATA
+    for model_class, metadata in CLASS_METADATA.items():
+        assert metadata["label_es"].strip(), model_class
+        assert metadata["category"] in CLASS_NAMES_ES, model_class
+        assert metadata["category_es"] == CLASS_NAMES_ES[metadata["category"]], model_class
+        assert isinstance(metadata["is_waste"], bool), model_class
+    assert resolve_class_metadata("bus")["label_es"] == "autobús"
+    assert resolve_class_metadata("frisbee")["label_es"] == "disco volador"
+    assert resolve_class_metadata("snowboard")["label_es"] == "tabla de nieve"
+    assert resolve_class_metadata("unseen-object")["label_es"] == "Sin clasificar"
+
+
+def test_spanish_aliases_resolve_to_their_canonical_category_without_conflicts():
+    assert CLASS_ALIASES is SPANISH_ALIASES
+    for alias, category in SPANISH_ALIASES.items():
+        metadata = resolve_class_metadata(alias)
+        assert metadata["category"] == category, alias
+        assert metadata["category_es"] == CLASS_NAMES_ES[category], alias
+
+
+def test_ambiguous_coco_objects_are_not_forced_into_waste_categories():
+    for model_class in ("bottle", "cup", "bowl", "vase", "book", "toothbrush"):
+        metadata = resolve_class_metadata(model_class)
+        assert metadata["category"] == "none", model_class
+        assert metadata["is_waste"] is False, model_class
 
 
 # ---------------------------------------------------------------
