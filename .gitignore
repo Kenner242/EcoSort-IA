@@ -10,6 +10,7 @@ runs/
 models/best_ncnn_model/
 dataset/images/
 dataset/labels/
+dataset/split_report.json
 dataset/raw/images/*
 dataset/raw/labels/*
 !dataset/raw/*/.gitkeep
